@@ -122,7 +122,7 @@ ARGUMENTS
 ```bash
 pnpm build && ./dist/cli.mjs --outDir ./my-output --toPdf https://gallica.bnf.fr/ark:/12148/bpt6k42472912
 
-pmpn build && ./dist/cli.mjs --outDir ./my-output --toPdf --ignoreCompleted --overwrite --fromFile ./document-urls.txt
+pnpm build && ./dist/cli.mjs --outDir ./my-output --toPdf --ignoreCompleted --overwrite --fromFile ./document-urls.txt
 ```
 
 <!-- Contributing -->

@@ -1,7 +1,7 @@
 import type { LocalContext } from '@/context'
 import { Buffer } from 'node:buffer'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { delay, retry } from 'es-toolkit'
 import { PDFDocument } from 'pdf-lib'
 import {
@@ -29,7 +29,28 @@ type DocumentResult = {
 }
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return error instanceof Error
+    ? error.message
+    : String(error)
+}
+
+async function fetchWithRetry(url: string): Promise<Response> {
+  let status = 0
+
+  return retry(async () => {
+    const response = await fetch(url)
+    status = response.status
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText} (${url})`)
+    }
+    return response
+  }, {
+    retries: MAX_RETRY_ATTEMPTS,
+    // Exponential backoff, capped at one minute, to ride out rate limits
+    delay: attempts => Math.min(DELAY_BETWEEN_REQUESTS_MS * 2 ** attempts, 60_000),
+    // Client errors such as 403 or 404 do not change on retry
+    shouldRetry: () => status < 400 || status >= 500 || status === 429,
+  })
 }
 
 export default async function (
@@ -38,9 +59,9 @@ export default async function (
   ...documentUrls: string[]
 ): Promise<void> {
   const outDirFlag = flags.outDir ?? OUTPUT_BASE_DIR
-  const toPdfFlag = flags.toPdf || DEFAULT_TO_PDF
-  const ignoreCompletedFlag = flags.ignoreCompleted || DEFAULT_IGNORE_COMPLETED
-  const overwriteFlag = flags.overwrite || DEFAULT_OVERWRITE
+  const toPdfFlag = flags.toPdf ?? DEFAULT_TO_PDF
+  const ignoreCompletedFlag = flags.ignoreCompleted ?? DEFAULT_IGNORE_COMPLETED
+  const overwriteFlag = flags.overwrite ?? DEFAULT_OVERWRITE
   const fromFileFlag = flags.fromFile
 
   let bookUrls = documentUrls
@@ -52,7 +73,10 @@ export default async function (
         .split('\n')
         .map(line => line.trim())
         .filter(line => line.length > 0)
-      bookUrls = [...bookUrls, ...urlsFromFile]
+      bookUrls = [
+        ...bookUrls,
+        ...urlsFromFile,
+      ]
     }
     catch (error) {
       logger.error(
@@ -97,14 +121,7 @@ export default async function (
         )
       }
       else {
-        const response = await retry(async () => {
-          const response = await fetch(documentNameUrl)
-          if (!response.ok) {
-            await delay(DELAY_BETWEEN_REQUESTS_MS)
-            throw new Error(response.statusText)
-          }
-          return response
-        }, MAX_RETRY_ATTEMPTS)
+        const response = await fetchWithRetry(documentNameUrl)
         // eslint-disable-next-line ts/no-unsafe-assignment
         const data = await response.json() as any
         // eslint-disable-next-line ts/no-unsafe-call, ts/no-unsafe-member-access
@@ -131,7 +148,7 @@ export default async function (
     await mkdir(documentOutputPath, { recursive: true })
 
     // Skip if PDF already exists
-    if (ignoreCompletedFlag && toPdfFlag && existsSync(pdfPath)) {
+    if (ignoreCompletedFlag && !overwriteFlag && toPdfFlag && existsSync(pdfPath)) {
       logger.info(`PDF already exists at ${pdfPath}, skipping document.`)
       return {
         documentUrl,
@@ -161,14 +178,7 @@ export default async function (
           'https://gallica.bnf.fr/services/ajax/pagination/SINGLE/',
         )
 
-        manifest = await retry(async () => {
-          const response = await fetch(manifestUrl)
-          if (!response.ok) {
-            await delay(DELAY_BETWEEN_REQUESTS_MS)
-            throw new Error(`HTTP ${response.status} ${response.statusText}`)
-          }
-          return response.json()
-        }, MAX_RETRY_ATTEMPTS)
+        manifest = await (await fetchWithRetry(manifestUrl)).json()
 
         logger.info(`Fetched manifest from ${manifestUrl}`)
 
@@ -231,20 +241,15 @@ export default async function (
         const filename = imageData.name
         const filePath = `${documentOutputPath}/${filename}`
 
-        const response = await retry(async () => {
-          const response = await fetch(imageData.url)
-          if (!response.ok) {
-            await delay(DELAY_BETWEEN_REQUESTS_MS)
-            throw new Error(response.statusText)
-          }
-          return response
-        }, MAX_RETRY_ATTEMPTS)
+        const response = await fetchWithRetry(imageData.url)
+        const buffer = Buffer.from(await response.arrayBuffer())
 
-        const arrayBuffer: ArrayBuffer = await response.arrayBuffer()
-        const buffer = Buffer.from(arrayBuffer)
-
-        await writeFile(filePath, buffer)
+        // Rename after writing so an interrupted run leaves no truncated image
+        await writeFile(`${filePath}.part`, buffer)
+        await rename(`${filePath}.part`, filePath)
         logger.info(`Saved image to ${filePath}`)
+
+        await delay(DELAY_BETWEEN_REQUESTS_MS)
       }
       catch (error) {
         errors.push(`image: ${getErrorMessage(error)}`)
